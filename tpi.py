@@ -40,6 +40,8 @@ import wiringpi
 import spidev
 import time
 import sys
+import argparse
+import os
 
 # setup GPIO
 SS_PIN = 0
@@ -1214,7 +1216,268 @@ def showMenu():
     print("  Q/q = Quit program")
     print("="*60)
 
-if __name__ == '__main__':
+def parseArguments():
+    """Parse and return command line arguments."""
+    parser = argparse.ArgumentParser(
+        description='AVR TPI Programmer for ATtiny microcontrollers',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''
+Examples:
+  %(prog)s                          # Start in interactive mode
+  %(prog)s --identify               # Identify connected device
+  %(prog)s --erase                  # Erase entire chip
+  %(prog)s --program firmware.hex   # Program hex file
+  %(prog)s --dump                   # Dump all memory
+  %(prog)s --read-config            # Read configuration byte
+  %(prog)s --read-lock              # Read lock bits
+  %(prog)s --read-cal               # Read calibration byte
+  %(prog)s --program firmware.hex --verify  # Program and verify
+
+Supported devices: ATtiny4/5/9/10/20/40/102/104
+        '''
+    )
+    
+    # Device operations
+    parser.add_argument('--identify', '-i', action='store_true',
+                       help='Identify connected device and show signature')
+    parser.add_argument('--dump', '-d', action='store_true',
+                       help='Dump all memory contents')
+    
+    # Memory operations
+    parser.add_argument('--program', '-p', type=str, metavar='HEXFILE',
+                       help='Program flash memory from Intel hex file')
+    parser.add_argument('--erase', '-e', action='store_true',
+                       help='Erase entire chip (flash + config + lock bits)')
+    parser.add_argument('--erase-section', type=str, metavar='SECTION',
+                       choices=['program', 'config', 'lockbits'],
+                       help='Erase specific section only')
+    parser.add_argument('--verify', '-v', action='store_true',
+                       help='Verify programmed data (use with --program)')
+    
+    # Configuration operations  
+    parser.add_argument('--read-config', action='store_true',
+                       help='Read configuration byte')
+    parser.add_argument('--write-config', type=str, metavar='VALUE',
+                       help='Write configuration byte (hex value, e.g., 0xFF)')
+    parser.add_argument('--set-fuse', type=str, metavar='FUSE',
+                       choices=['ckout', 'wdton', 'rstdisbl'],
+                       help='Set (enable) configuration fuse bit')
+    parser.add_argument('--clear-fuse', type=str, metavar='FUSE', 
+                       choices=['ckout', 'wdton', 'rstdisbl'],
+                       help='Clear (disable) configuration fuse bit')
+    
+    # Lock bit operations
+    parser.add_argument('--read-lock', action='store_true',
+                       help='Read lock bits')
+    parser.add_argument('--write-lock', type=str, metavar='VALUE',
+                       help='Write lock bits (hex value, e.g., 0xFC)')
+    
+    # Information operations
+    parser.add_argument('--read-cal', action='store_true',
+                       help='Read calibration byte')
+    parser.add_argument('--read-sig', action='store_true',
+                       help='Read device signature')
+    parser.add_argument('--device-info', action='store_true',
+                       help='Read all device information')
+    
+    # System options
+    parser.add_argument('--quiet', '-q', action='store_true',
+                       help='Suppress non-essential output')
+    parser.add_argument('--force', '-f', action='store_true',
+                       help='Skip safety confirmations (use with caution)')
+    
+    return parser.parse_args()
+
+def programFromFile(hex_file_path, verify=False):
+    """
+    Program device from Intel hex file.
+    
+    Args:
+        hex_file_path (str): Path to hex file
+        verify (bool): Verify programming after write
+        
+    Returns:
+        bool: True if successful, False if failed
+    """
+    if not os.path.isfile(hex_file_path):
+        print(f"ERROR: Hex file not found: {hex_file_path}")
+        return False
+    
+    try:
+        print(f"Programming device from: {hex_file_path}")
+        
+        # Read hex file content
+        with open(hex_file_path, 'r') as f:
+            hex_content = f.read()
+        
+        # Store original stdin to restore later
+        original_stdin = sys.stdin
+        
+        # Temporarily redirect stdin to hex file content
+        from io import StringIO
+        sys.stdin = StringIO(hex_content)
+        
+        # Program the device
+        result = writeProgram()
+        
+        # Restore stdin
+        sys.stdin = original_stdin
+        
+        if result:
+            print("Programming completed successfully")
+            if verify:
+                print("Note: Built-in verification was performed during programming")
+            return True
+        else:
+            print("Programming failed")
+            return False
+            
+    except Exception as e:
+        # Restore stdin in case of error
+        sys.stdin = original_stdin
+        print(f"ERROR: Failed to program from file: {e}")
+        return False
+
+def executeCommandLineOperation(args):
+    """
+    Execute the operation specified by command line arguments.
+    
+    Args:
+        args: Parsed command line arguments
+        
+    Returns:
+        bool: True if operation successful, False if failed
+    """
+    success = True
+    
+    try:
+        # Initialize TPI
+        if not start_tpi():
+            print("ERROR: Failed to initialize TPI communication")
+            return False
+        
+        # Identify device first (unless quiet mode)
+        if not args.quiet:
+            print("Identifying device...")
+            checkID()
+        
+        # Execute requested operations in logical order
+        
+        # Device information operations (read-only, safe)
+        if args.identify:
+            checkID()
+            
+        if args.read_sig:
+            readDeviceSignature()
+            
+        if args.read_cal:
+            readCalibrationByte()
+            
+        if args.read_config:
+            readConfigurationByte()
+            
+        if args.read_lock:
+            readLockBits()
+            
+        if args.device_info:
+            data = readAllSignatureData()
+            if data:
+                print("\n=== DEVICE INFORMATION ===")
+                for key, value in data.items():
+                    print(f"{key}: {value}")
+        
+        if args.dump:
+            dumpMemory()
+        
+        # Destructive operations (require confirmation unless forced)
+        
+        if args.erase:
+            if args.force or input("WARNING: Erase entire chip? (y/N): ").lower() == 'y':
+                if not eraseChip():
+                    success = False
+            else:
+                print("Chip erase cancelled")
+        
+        if args.erase_section:
+            section_name = args.erase_section.lower()
+            print(f"Erasing {section_name} section...")
+            if not eraseSection(section_name):
+                success = False
+        
+        if args.program:
+            if not programFromFile(args.program, args.verify):
+                success = False
+        
+        # Configuration operations
+        if args.write_config:
+            try:
+                config_val = int(args.write_config, 0)  # Support hex (0xFF) and decimal
+                if 0 <= config_val <= 255:
+                    if not writeConfigurationByte(config_val):
+                        success = False
+                else:
+                    print("ERROR: Configuration value must be 0-255")
+                    success = False
+            except ValueError:
+                print("ERROR: Invalid configuration value format")
+                success = False
+        
+        if args.set_fuse:
+            if not setConfigurationBit(args.set_fuse, True):
+                success = False
+        
+        if args.clear_fuse:
+            if not setConfigurationBit(args.clear_fuse, False):
+                success = False
+        
+        if args.write_lock:
+            try:
+                lock_val = int(args.write_lock, 0)  # Support hex and decimal
+                if 0 <= lock_val <= 255:
+                    if args.force:
+                        # Bypass interactive confirmation in writeLockBits
+                        print(f"Programming lock bits to 0x{lock_val:02X} (forced)")
+                        setPointer(NVM_LOCK_START)
+                        writeIO(NVMCMD, NVM_WORD_WRITE)
+                        tpi_send_byte(SSTp)
+                        tpi_send_byte(lock_val)
+                        tpi_send_byte(SSTp)
+                        tpi_send_byte(0xFF)
+                        timeout_counter = 0
+                        while (readIO(NVMCSR) & (1<<7)) != 0x00:
+                            timeout_counter += 1
+                            if timeout_counter > 10000:
+                                print("Timeout waiting for lock bit programming")
+                                success = False
+                                break
+                            time.sleep(0.001)
+                        writeIO(NVMCMD, NVM_NOP)
+                        if success:
+                            print("Lock bits programmed successfully")
+                    else:
+                        if not writeLockBits(lock_val):
+                            success = False
+                else:
+                    print("ERROR: Lock bit value must be 0-255")
+                    success = False
+            except ValueError:
+                print("ERROR: Invalid lock bit value format")
+                success = False
+        
+        return success
+        
+    except Exception as e:
+        print(f"ERROR: Command line operation failed: {e}")
+        return False
+    finally:
+        # Always clean up TPI connection
+        try:
+            finish()
+        except:
+            pass
+
+def runInteractiveMode():
+    """Run the programmer in interactive mode."""
     print("AVR TPI Programmer Starting...")
     
     # Initialize TPI communication
@@ -1224,6 +1487,7 @@ if __name__ == '__main__':
         sys.exit(1)
     
     # Initial device identification
+    global idChecked
     if not idChecked:
         print("\nPerforming initial device identification...")
         checkID()
@@ -1233,7 +1497,7 @@ if __name__ == '__main__':
     # Show initial menu
     showMenu()
     
-    # Main command loop
+    # Main command loop (existing interactive code)
     while True:
         try:
             print("\nTPI> ", end="")
@@ -1248,7 +1512,7 @@ if __name__ == '__main__':
                     print("Failed to initialize TPI - check connections")
                     continue
 
-            # Process commands
+            # Process commands (existing command processing code)
             if cmd in ['R', 'RESET']:
                 quickReset()
                 print("Device reset completed")
@@ -1260,10 +1524,12 @@ if __name__ == '__main__':
                 dumpMemory()
 
             elif cmd in ['H', 'HV']:
+                global HVP
                 HVP = 1 - HVP
                 hvserial()
 
             elif cmd in ['T', 'TOGGLE']:
+                global HVON
                 HVON = 1 - HVON
                 hvserial()
 
@@ -1338,7 +1604,6 @@ if __name__ == '__main__':
 
             elif cmd in ['V', 'VERIFY']:
                 print("Verify functionality not yet implemented")
-                # TODO: Add program verification
 
             elif cmd in ['?', 'HELP', 'MENU']:
                 showMenu()
@@ -1369,3 +1634,42 @@ if __name__ == '__main__':
     except:
         pass
     print("TPI programmer terminated")
+
+if __name__ == '__main__':
+    try:
+        # Parse command line arguments
+        args = parseArguments()
+        
+        # Check if any command line operations were specified
+        has_cmdline_ops = any([
+            args.identify, args.dump, args.program, args.erase, args.erase_section,
+            args.read_config, args.write_config, args.set_fuse, args.clear_fuse,
+            args.read_lock, args.write_lock, args.read_cal, args.read_sig,
+            args.device_info
+        ])
+        
+        if has_cmdline_ops:
+            # Command line mode - execute specified operations
+            print("AVR TPI Programmer - Command Line Mode")
+            if not args.quiet:
+                print("Hardware: Raspberry Pi SPI interface")
+                print("Target: AVR ATtiny devices via TPI")
+                print()
+            
+            success = executeCommandLineOperation(args)
+            
+            if not args.quiet:
+                print(f"\nOperation {'completed successfully' if success else 'failed'}")
+            
+            sys.exit(0 if success else 1)
+            
+        else:
+            # Interactive mode - no command line arguments provided
+            runInteractiveMode()
+            
+    except KeyboardInterrupt:
+        print("\n\nProgram interrupted by user")
+        sys.exit(1)
+    except Exception as e:
+        print(f"\nFATAL ERROR: {e}")
+        sys.exit(1)
